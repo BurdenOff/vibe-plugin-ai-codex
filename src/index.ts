@@ -49,6 +49,8 @@ interface AIModelInfo {
   supportsStreaming: boolean;
   inputPricePerMToken: number;
   outputPricePerMToken: number;
+  /** The model a new session starts with (read by the web app). */
+  isDefault?: boolean;
 }
 
 interface AIProviderCapabilities {
@@ -286,17 +288,33 @@ const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["sdk", "cli"];
 const CLI_NPM_PACKAGE = "@openai/codex";
 
+/**
+ * Models OpenAI no longer serves. `codex-mini-latest` answers "404 The model
+ * does not exist or you do not have access to it" (BOFF-36774). Sessions
+ * saved with one of these run on the default model instead of failing.
+ */
+const RETIRED_MODELS: ReadonlySet<string> = new Set(["codex-mini-latest"]);
+
+/** The model to call for a configured one: the default for none or a retired one. */
+export function resolveCodexModel(model: string | null | undefined): string {
+  const id = model?.trim();
+  return id && !RETIRED_MODELS.has(id) ? id : DEFAULT_MODEL;
+}
+
+// The default model is listed first and marked, so every client that picks
+// "the marked one, else the first one" starts on a model that works.
 const CODEX_MODELS: AIModelInfo[] = [
   {
-    id: "codex-mini-latest",
-    name: "Codex Mini",
+    id: "gpt-4.1-mini",
+    name: "GPT-4.1 Mini",
     provider: PROVIDER_NAME,
-    contextWindow: 200_000,
-    maxOutputTokens: 100_000,
-    supportsVision: false,
+    contextWindow: 1_047_576,
+    maxOutputTokens: 32_768,
+    supportsVision: true,
     supportsStreaming: true,
-    inputPricePerMToken: 1.5,
-    outputPricePerMToken: 6.0,
+    inputPricePerMToken: 0.4,
+    outputPricePerMToken: 1.6,
+    isDefault: true,
   },
   {
     id: "gpt-4.1",
@@ -308,17 +326,6 @@ const CODEX_MODELS: AIModelInfo[] = [
     supportsStreaming: true,
     inputPricePerMToken: 2.0,
     outputPricePerMToken: 8.0,
-  },
-  {
-    id: "gpt-4.1-mini",
-    name: "GPT-4.1 Mini",
-    provider: PROVIDER_NAME,
-    contextWindow: 1_047_576,
-    maxOutputTokens: 32_768,
-    supportsVision: true,
-    supportsStreaming: true,
-    inputPricePerMToken: 0.4,
-    outputPricePerMToken: 1.6,
   },
   {
     id: "gpt-4.1-nano",
@@ -434,7 +441,7 @@ class CodexSdkAdapter implements ProviderAdapter {
   }> {
     const client = await this.getClient();
     const startTime = Date.now();
-    const model = config.model || DEFAULT_MODEL;
+    const model = resolveCodexModel(config.model);
 
     const params: Record<string, unknown> = {
       model,
@@ -479,7 +486,7 @@ class CodexSdkAdapter implements ProviderAdapter {
   }> {
     const client = await this.getClient();
     const startTime = Date.now();
-    const model = config.model || DEFAULT_MODEL;
+    const model = resolveCodexModel(config.model);
 
     const params: Record<string, unknown> = {
       model,
@@ -789,7 +796,7 @@ class CodexCliAdapter implements ProviderAdapter {
       "never",
       ...permissionFlags(config.permissionMode),
     ];
-    if (config.model) args.push("--model", config.model);
+    if (config.model) args.push("--model", resolveCodexModel(config.model));
     args.push(prompt);
     return args;
   }
@@ -844,7 +851,7 @@ class CodexCliAdapter implements ProviderAdapter {
     // CLI does not provide real token counts; approximate from character lengths
     const inputTokens = Math.ceil(prompt.length / 4);
     const outputTokens = Math.ceil(content.length / 4);
-    const model = config.model || DEFAULT_MODEL;
+    const model = resolveCodexModel(config.model);
 
     return {
       content,
@@ -1360,7 +1367,7 @@ class CodexProvider implements AIAgentProvider {
     const config: AISessionConfig = {
       name: "vibe-ai-sdk",
       agentType: PROVIDER_NAME,
-      model: opts.model ?? DEFAULT_MODEL,
+      model: resolveCodexModel(opts.model),
       maxTokens: opts.maxTokens ?? DEFAULT_MAX_TOKENS,
       providerConfig: opts.extras,
     };
@@ -1421,7 +1428,7 @@ class CodexProvider implements AIAgentProvider {
     inputTokens: number,
     outputTokens: number,
   ): void {
-    const model = session.config.model || DEFAULT_MODEL;
+    const model = resolveCodexModel(session.config.model);
     const modelInfo = CODEX_MODELS.find((m) => m.id === model);
 
     session.stats.inputTokens += inputTokens;
