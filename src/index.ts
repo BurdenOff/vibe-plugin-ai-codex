@@ -22,6 +22,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Elysia } from "elysia";
+import { findCliBinary } from "./cli-lookup";
 import type {
   HostServices,
   VibePlugin,
@@ -263,23 +264,19 @@ interface ProviderAdapter {
 const PROVIDER_NAME = "codex";
 const CLI_COMMAND = "codex";
 /**
- * Resolve CLI binary path with platform-correct extension.
- * On Windows, Bun.spawn calls CreateProcess directly (no PATHEXT), so a bare
- * name won't find `name.exe`/`name.cmd`. Bun.which searches PATH like the shell.
+ * Resolve the Codex CLI on every use, not once at load: the plugin's own
+ * "Install CLI" step can add it while the agent runs. The lookup covers PATH,
+ * the global bin folders a service's PATH often lacks and the agent's tool
+ * cache (see cli-lookup.ts). When nothing is found the platform name is
+ * returned, so spawning fails with the usual "not installed" message.
  */
 function platformExeName(base: string): string {
   return process.platform === "win32" ? `${base}.exe` : base;
 }
 
-function resolveCliBin(): string {
-  const found =
-    typeof Bun !== "undefined" && typeof Bun.which === "function"
-      ? Bun.which(CLI_COMMAND, { PATH: process.env.PATH })
-      : null;
-  if (found) return found;
-  return platformExeName(CLI_COMMAND);
+function cliBin(): string {
+  return findCliBinary(CLI_COMMAND) ?? platformExeName(CLI_COMMAND);
 }
-const CLI_BIN = resolveCliBin();
 
 const DISPLAY_NAME = "OpenAI Codex";
 const DEFAULT_MODEL = "gpt-4.1-mini";
@@ -748,7 +745,7 @@ class CodexCliAdapter implements ProviderAdapter {
     ) {
       return;
     }
-    const proc = this.spawnFn([CLI_BIN, "login", "--with-api-key"], {
+    const proc = this.spawnFn([cliBin(), "login", "--with-api-key"], {
       stdin: "pipe",
       stdout: "ignore",
       stderr: "pipe",
@@ -828,7 +825,7 @@ class CodexCliAdapter implements ProviderAdapter {
     const home = this.codexHome();
     await this.ensureAuth(home);
 
-    const proc = this.spawnFn([CLI_BIN, ...args], {
+    const proc = this.spawnFn([cliBin(), ...args], {
       stdout: "pipe",
       stderr: "pipe",
       cwd: config.workingDirectory || process.cwd(),
@@ -884,7 +881,7 @@ class CodexCliAdapter implements ProviderAdapter {
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
     try {
-      const proc = Bun.spawnSync([CLI_BIN, "--version"], {
+      const proc = Bun.spawnSync([cliBin(), "--version"], {
         timeout: 5000,
         stdout: "pipe",
         stderr: "ignore",
@@ -902,7 +899,7 @@ class CodexCliAdapter implements ProviderAdapter {
     } catch {
       return {
         ok: false,
-        message: `${DISPLAY_NAME} CLI not installed or not in PATH`,
+        message: `${DISPLAY_NAME} CLI not found on this agent. Run "bun install -g ${CLI_NPM_PACKAGE}" on the agent machine, then check again.`,
       };
     }
   }
@@ -1025,8 +1022,8 @@ class CodexProvider implements AIAgentProvider {
       return "sdk";
 
     try {
-      // Cross-platform binary discovery via Bun.which (handles PATHEXT on Windows).
-      if (Bun.which(CLI_COMMAND, { PATH: process.env.PATH })) return "cli";
+      // Same lookup as the spawn path: PATH, global bin folders, tool cache.
+      if (findCliBinary(CLI_COMMAND)) return "cli";
     } catch {
       // CLI not found
     }
@@ -1482,7 +1479,7 @@ class CodexProvider implements AIAgentProvider {
 
 function getCliVersion(): string | null {
   try {
-    const proc = Bun.spawnSync([CLI_BIN, "--version"], {
+    const proc = Bun.spawnSync([cliBin(), "--version"], {
       timeout: 5000,
       stdout: "pipe",
       stderr: "ignore",
