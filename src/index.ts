@@ -23,6 +23,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Elysia } from "elysia";
 import { findCliBinary } from "./cli-lookup";
+import {
+  bunBinary,
+  cliLaunch,
+  cliLaunchSync,
+  commandVersion,
+  hostEnv,
+  installNpmCli,
+  nodeScriptOf,
+  prereqInstallResult,
+  resolveCli,
+  shortVersion,
+  type InstallOutcome,
+  type VendorCliEnv,
+} from "./vendor-cli.js";
 import type {
   HostServices,
   VibePlugin,
@@ -264,19 +278,47 @@ interface ProviderAdapter {
 const PROVIDER_NAME = "codex";
 const CLI_COMMAND = "codex";
 /**
- * Resolve the Codex CLI on every use, not once at load: the plugin's own
- * "Install CLI" step can add it while the agent runs. The lookup covers PATH,
- * the global bin folders a service's PATH often lacks and the agent's tool
- * cache (see cli-lookup.ts). When nothing is found the platform name is
- * returned, so spawning fails with the usual "not installed" message.
+ * The bare command name, used only when the CLI is not found anywhere, so
+ * spawning fails with the usual "not installed" message. The lookup itself
+ * (resolveCli in vendor-cli.ts) runs on every use and covers PATH, the global
+ * bin folders a service's PATH often lacks and the agent's tool cache.
  */
 function platformExeName(base: string): string {
   return process.platform === "win32" ? `${base}.exe` : base;
 }
 
-function cliBin(): string {
-  return findCliBinary(CLI_COMMAND) ?? platformExeName(CLI_COMMAND);
+/**
+ * The Codex CLI from npm is a Node.js script (`#!/usr/bin/env node`) that
+ * starts its native binary. It needs Node.js 16 or newer; where Node.js is
+ * missing or older, the script runs on the agent's Bun instead (Linux and
+ * macOS; Bun's shim does it on Windows), like crush, copilot, pi and gemini
+ * (BOFF-33913).
+ */
+const MIN_NODE: [number, number] = [16, 0];
+
+/**
+ * How to start the CLI, resolved on every use and not once at load: a CLI
+ * installed by `/prereqs/install` (often into `~/.bun/bin`, which may not be
+ * on the agent's PATH) is found without a restart.
+ */
+export async function cliCommand(
+  host: VendorCliEnv = hostEnv(),
+): Promise<string[]> {
+  const launch = await cliLaunch(CLI_COMMAND, host, { minNode: MIN_NODE });
+  return launch?.argv ?? [platformExeName(CLI_COMMAND)];
 }
+
+/** `codex --version`, run the way `cliCommand` starts it; null when it cannot run. */
+async function getCliVersion(
+  host: VendorCliEnv = hostEnv(),
+): Promise<string | null> {
+  const launch = await cliLaunch(CLI_COMMAND, host, { minNode: MIN_NODE });
+  return launch ? commandVersion(launch.argv, host) : null;
+}
+
+const INSTALL_HINT =
+  "bun add -g @openai/codex   (or: npm install -g @openai/codex)";
+const INSTALL_STEP = `Run \`vibe ai install codex\` (or Plugins > OpenAI Codex > Prerequisites). By hand: ${INSTALL_HINT}`;
 
 const DISPLAY_NAME = "OpenAI Codex";
 const DEFAULT_MODEL = "gpt-4.1-mini";
@@ -624,6 +666,8 @@ interface CodexCliAdapterOptions {
   profileName?: string;
   instanceId?: string;
   spawnFn?: typeof Bun.spawn;
+  /** How to start the CLI (tests); defaults to `cliCommand()`. */
+  cliCommand?: () => Promise<string[]>;
 }
 
 class CodexCliAdapter implements ProviderAdapter {
@@ -632,6 +676,7 @@ class CodexCliAdapter implements ProviderAdapter {
   private readonly instanceId: string;
   private readonly scopedHomeDir: string;
   private readonly spawnFn: typeof Bun.spawn;
+  private readonly cliCommand: () => Promise<string[]>;
   private loggedInState: { home: string; keyHash: string } | null = null;
   private createdScopedHome = false;
 
@@ -642,6 +687,7 @@ class CodexCliAdapter implements ProviderAdapter {
     this.resolveApiKey = resolveApiKey;
     this.instanceId = options.instanceId ?? crypto.randomUUID();
     this.spawnFn = options.spawnFn ?? Bun.spawn.bind(Bun);
+    this.cliCommand = options.cliCommand ?? (() => cliCommand());
     const profileSegment = sanitizePathSegment(
       options.profileName ?? "default",
     );
@@ -745,13 +791,16 @@ class CodexCliAdapter implements ProviderAdapter {
     ) {
       return;
     }
-    const proc = this.spawnFn([cliBin(), "login", "--with-api-key"], {
-      stdin: "pipe",
-      stdout: "ignore",
-      stderr: "pipe",
-      env: { ...(process.env as Record<string, string>), CODEX_HOME: home },
-      timeout: 30_000,
-    });
+    const proc = this.spawnFn(
+      [...(await this.cliCommand()), "login", "--with-api-key"],
+      {
+        stdin: "pipe",
+        stdout: "ignore",
+        stderr: "pipe",
+        env: { ...(process.env as Record<string, string>), CODEX_HOME: home },
+        timeout: 30_000,
+      },
+    );
     proc.stdin.write(apiKey);
     await proc.stdin.end();
     const exitCode = await proc.exited;
@@ -825,7 +874,7 @@ class CodexCliAdapter implements ProviderAdapter {
     const home = this.codexHome();
     await this.ensureAuth(home);
 
-    const proc = this.spawnFn([cliBin(), ...args], {
+    const proc = this.spawnFn([...(await this.cliCommand()), ...args], {
       stdout: "pipe",
       stderr: "pipe",
       cwd: config.workingDirectory || process.cwd(),
@@ -880,29 +929,50 @@ class CodexCliAdapter implements ProviderAdapter {
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
-    try {
-      const proc = Bun.spawnSync([cliBin(), "--version"], {
-        timeout: 5000,
-        stdout: "pipe",
-        stderr: "ignore",
-      });
-      if (proc.exitCode === 0) {
-        return {
-          ok: true,
-          message: `${DISPLAY_NAME} CLI ${proc.stdout.toString().trim()}`,
-        };
-      }
-      return {
-        ok: false,
-        message: `${DISPLAY_NAME} CLI not available (exit code ${proc.exitCode})`,
-      };
-    } catch {
-      return {
-        ok: false,
-        message: `${DISPLAY_NAME} CLI not found on this agent. Run "bun install -g ${CLI_NPM_PACKAGE}" on the agent machine, then check again.`,
-      };
-    }
+    return cliHealth();
   }
+}
+
+/**
+ * Whether the Codex CLI can run here, with the next step when it cannot
+ * (BOFF-33913). A Node.js script runs on the agent's Bun where Node.js is
+ * missing, so "/usr/bin/env: node: No such file or directory" no longer ends
+ * in "exit code 127".
+ */
+export async function cliHealth(
+  host: VendorCliEnv = hostEnv(),
+): Promise<{ ok: boolean; message: string }> {
+  const bin = resolveCli(CLI_COMMAND, host);
+  if (!bin) {
+    return {
+      ok: false,
+      message: `${DISPLAY_NAME} CLI (${CLI_COMMAND}) not found on PATH or in ~/.bun/bin. ${INSTALL_STEP}`,
+    };
+  }
+  const launch = (await cliLaunch(CLI_COMMAND, host, {
+    minNode: MIN_NODE,
+  })) ?? { argv: [bin], viaBun: false };
+  const version = await commandVersion(launch.argv, host);
+  if (!version) {
+    const noRuntime =
+      !launch.viaBun && nodeScriptOf(bin, host) !== null && !bunBinary(host);
+    return {
+      ok: false,
+      message: noRuntime
+        ? `${DISPLAY_NAME} CLI at ${bin} is a Node.js script, and neither Node.js 16 or newer nor Bun was found to run it. Install Node.js (https://nodejs.org) or Bun (https://bun.sh), then press Check again.`
+        : `${DISPLAY_NAME} CLI is installed at ${bin} but \`${CLI_COMMAND} --version\` failed${launch.viaBun ? " (also on the agent's Bun)" : ""}. Reinstall it with \`vibe ai install codex\`; if it still fails, install Node.js 16 or newer.`,
+    };
+  }
+  return {
+    ok: true,
+    message: `${DISPLAY_NAME} CLI ${shortVersion(version)}${
+      launch.viaBun
+        ? " (runs on the agent's Bun: Node.js 16 or newer was not found)"
+        : launch.argv.length > 1
+          ? ` (runs on ${launch.argv[0]}, which is not on the agent's PATH)`
+          : ""
+    }`,
+  };
 }
 
 // ── Provider Implementation ─────────────────────────────────────────────
@@ -1351,7 +1421,7 @@ class CodexProvider implements AIAgentProvider {
     const env: Record<string, string> = {};
     const apiKey = process.env["OPENAI_API_KEY"]?.trim() || this.cachedApiKey;
     if (apiKey) env["OPENAI_API_KEY"] = apiKey;
-    return { binary: CLI_COMMAND, env };
+    return { ...cliLaunchBinary(), env };
   }
 
   async sdkOneShot(opts: {
@@ -1477,102 +1547,67 @@ class CodexProvider implements AIAgentProvider {
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
-function getCliVersion(): string | null {
-  try {
-    const proc = Bun.spawnSync([cliBin(), "--version"], {
-      timeout: 5000,
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    if (proc.exitCode === 0) return proc.stdout.toString().trim();
-  } catch {
-    // Binary not found.
-  }
-  return null;
+/**
+ * The binary for `vibe ai run codex` (synchronous): the same choice as
+ * `cliCommand`, including the Node.js 16 minimum. The Node.js script runs on
+ * a Node.js outside PATH by its absolute path, or on the agent's Bun, when
+ * the Node.js on PATH is missing or too old.
+ */
+export function cliLaunchBinary(host: VendorCliEnv = hostEnv()): {
+  binary: string;
+  baseArgs?: string[];
+} {
+  const launch = cliLaunchSync(CLI_COMMAND, host, { minNode: MIN_NODE });
+  if (!launch) return { binary: CLI_COMMAND };
+  const [binary = CLI_COMMAND, ...baseArgs] = launch.argv;
+  return baseArgs.length ? { binary, baseArgs } : { binary };
+}
+
+function installCli(): Promise<InstallOutcome> {
+  return installNpmCli(CLI_NPM_PACKAGE);
 }
 
 /**
- * Install a global npm CLI, runtime-resiliently. The agent always ships Bun
- * (it IS a Bun process) but NOT npm/node — the production agent image is Alpine
- * + Bun only — so a hard-coded `npm install -g` silently fails there. We try
- * each available global installer in turn and report the last error.
+ * Prerequisite routes the agent calls for `vibe plugin prereqs … install`
+ * and `vibe ai install codex`. When the CLI is still missing or cannot run
+ * after an install, the error says why and what to do (BOFF-33913).
  */
-function installGlobalNpmCli(pkgSpec: string): {
-  ok: boolean;
-  message: string;
-} {
-  const candidates: string[][] = [
-    ["bun", "install", "-g", pkgSpec],
-    ["npm", "install", "-g", pkgSpec],
-  ];
-  let lastError = "";
-  for (const cmd of candidates) {
-    const exe = cmd[0]!;
-    if (!Bun.which(exe, { PATH: process.env.PATH })) continue;
-    try {
-      const proc = Bun.spawnSync(cmd, {
-        timeout: 180_000,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      if (proc.exitCode === 0) return { ok: true, message: cmd.join(" ") };
-      lastError =
-        proc.stderr.toString().trim() || `${exe} exited ${proc.exitCode}`;
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
-    }
-  }
-  return {
-    ok: false,
-    message:
-      lastError ||
-      `No global installer (bun/npm) found. Run manually: bun install -g ${pkgSpec}`,
-  };
-}
-
-function createPrereqsRoutes() {
+export function createPrereqsRoutes(
+  install: () => InstallOutcome | Promise<InstallOutcome> = installCli,
+  version: () => string | null | Promise<string | null> = () => getCliVersion(),
+  health: () => Promise<{ ok: boolean; message: string }> = () => cliHealth(),
+) {
   return new Elysia({ prefix: "/prereqs" })
-    .get("/status", () => {
-      const version = getCliVersion();
+    .get("/status", async () => {
+      const found = await version();
       return {
-        satisfied: Boolean(version),
-        missing: version
+        satisfied: Boolean(found),
+        missing: found
           ? []
           : [
               {
                 name: CLI_COMMAND,
                 kind: "npm" as const,
                 requiresSudo: false,
-                description: `${DISPLAY_NAME} CLI for CLI mode`,
+                description: `${DISPLAY_NAME} CLI for CLI mode. By hand: ${INSTALL_HINT}`,
               },
             ],
       };
     })
-    .post("/install", () => {
-      if (getCliVersion()) {
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
+    .post("/install", async () => {
+      if (await version())
+        return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
+      const outcome = await install();
+      if (outcome.ok && !(await version())) {
+        const why = await health();
+        return prereqInstallResult(CLI_COMMAND, {
+          ok: false,
+          message: `${outcome.message} finished, but the ${CLI_COMMAND} command still does not run. ${why.message}`,
+          manual:
+            "add the folder it was installed to (for Bun: ~/.bun/bin) to PATH, then restart the agent with `vibe restart`",
+        });
       }
-
-      const result = installGlobalNpmCli(CLI_NPM_PACKAGE);
-      if (result.ok) {
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
-      }
-      return {
-        ok: false,
-        installed: [],
-        pendingSudo: [],
-        errors: [{ name: CLI_COMMAND, message: result.message }],
-      };
+      return prereqInstallResult(CLI_COMMAND, outcome);
     });
 }
 
