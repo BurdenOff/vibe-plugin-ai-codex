@@ -833,8 +833,13 @@ class CodexCliAdapter implements ProviderAdapter {
    * `--quiet` and require the `exec` subcommand for non-interactive runs.
    * `--skip-git-repo-check` lets it run in any working directory and
    * `--color never` keeps the captured stdout free of ANSI control codes.
+   *
+   * The final `-` makes `codex exec` read the prompt from stdin (see
+   * sendPrompt). The prompt is never an argument: every local user can read
+   * process arguments in the process list, and from the second message of a
+   * session on the prompt carries the whole conversation (BOFF-36880).
    */
-  private buildCliArgs(config: AISessionConfig, prompt: string): string[] {
+  private buildCliArgs(config: AISessionConfig): string[] {
     const args: string[] = [
       "exec",
       "--skip-git-repo-check",
@@ -843,7 +848,7 @@ class CodexCliAdapter implements ProviderAdapter {
       ...permissionFlags(config.permissionMode),
     ];
     if (config.model) args.push("--model", resolveCodexModel(config.model));
-    args.push(prompt);
+    args.push("-");
     return args;
   }
 
@@ -870,11 +875,14 @@ class CodexCliAdapter implements ProviderAdapter {
     metadata?: Record<string, unknown>;
   }> {
     const startTime = Date.now();
-    const args = this.buildCliArgs(config, prompt);
+    const args = this.buildCliArgs(config);
     const home = this.codexHome();
     await this.ensureAuth(home);
 
     const proc = this.spawnFn([...(await this.cliCommand()), ...args], {
+      // Bun writes the bytes and closes the pipe; that end-of-input is where
+      // `codex exec -` stops reading the prompt.
+      stdin: new TextEncoder().encode(prompt),
       stdout: "pipe",
       stderr: "pipe",
       cwd: config.workingDirectory || process.cwd(),
